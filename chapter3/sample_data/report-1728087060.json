@@ -1,0 +1,3 @@
+{"drone_id": "Alpha-1", "timestamp": "2025-10-04T20:31:05Z", "battery_level": 0.55, "status": "In-Flight"}
+{"drone_id": "Delta-4", "timestamp": "2025-10-04T20:31:12Z", "battery_level": 0.15, "status": "Returning"}
+{"drone_id": "Bravo-2", "timestamp": "2025-10-04T20:31:18Z", "battery_level": 0.12, "status": "In-Flight"}

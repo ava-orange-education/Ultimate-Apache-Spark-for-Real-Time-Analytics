@@ -1,0 +1,221 @@
+# ============================================================================
+# Databricks Asset Bundle: Retail Order Analytics Pipeline
+# ============================================================================
+# A production-grade medallion architecture (Bronze → Silver → Gold)
+# pipeline for retail order data, deployed via DABs with CI/CD.
+#
+# Architecture:
+#   Data Generator → JSON files in Volume (landing zone)
+#   Auto Loader    → orders_bronze (Delta)
+#   Silver Transform → orders_silver (Delta)
+#   Gold Aggregate   → daily_sales_summary_gold, regional_performance_gold,
+#                      product_performance_gold (Delta)
+#   Data Quality     → validation checks across all layers
+#
+# Usage:
+#   databricks bundle validate -t dev
+#   databricks bundle deploy -t dev
+#   databricks bundle run -t dev generate_sample_data
+#   databricks bundle run -t dev retail_order_pipeline
+# ============================================================================
+
+bundle:
+  name: retail_order_analytics
+
+variables:
+  catalog:
+    description: "Unity Catalog name"
+    default: "main"
+  schema:
+    description: "Schema for pipeline tables"
+    default: "retail_analytics_dev"
+  landing_zone:
+    description: "Volume path for raw JSON file landing zone"
+    default: "/Volumes/main/retail_analytics_dev/data/landing_zone"
+  checkpoint_root:
+    description: "Root path for Auto Loader and streaming checkpoints"
+    default: "/Volumes/main/retail_analytics_dev/data/checkpoints"
+
+# ============================================================================
+# Workspace file sync configuration
+# ============================================================================
+sync:
+  exclude:
+    - .venv/
+    - __pycache__/
+    - "*.egg-info/"
+    - dist/
+    - .pytest_cache/
+    - .github/
+
+# ============================================================================
+# Resources: Jobs, Pipelines, and Compute
+# ============================================================================
+resources:
+  jobs:
+    # ------------------------------------------------------------------
+    # Job 1: Data Generator (writes JSON files to landing zone)
+    # ------------------------------------------------------------------
+    # Simulates an upstream transactional system dropping JSON files
+    # into a Volume. Run this before the ETL pipeline.
+    generate_sample_data:
+      name: "[${bundle.target}] Retail - Generate Sample Data"
+      tasks:
+        - task_key: generate_orders
+          job_cluster_key: etl_cluster
+          spark_python_task:
+            python_file: src/generators/generate_orders.py
+            parameters:
+              - "--catalog"
+              - ${var.catalog}
+              - "--schema"
+              - ${var.schema}
+              - "--landing-zone"
+              - ${var.landing_zone}
+              - "--num-orders"
+              - "10000"
+              - "--num-batches"
+              - "5"
+
+      job_clusters:
+        - job_cluster_key: etl_cluster
+          new_cluster:
+            spark_version: "16.3.x-scala2.12"
+            node_type_id: "Standard_DS3_v2"
+            num_workers: 1
+            spark_conf:
+              "spark.databricks.delta.optimizeWrite.enabled": "true"
+
+    # ------------------------------------------------------------------
+    # Job 2: ETL Pipeline (Landing Zone → Bronze → Silver → Gold → DQ)
+    # ------------------------------------------------------------------
+    retail_order_pipeline:
+      name: "[${bundle.target}] Retail - Order Analytics Pipeline"
+
+      tasks:
+        # Task 1: Bronze Ingestion (Auto Loader: JSON → Delta)
+        - task_key: bronze_ingestion
+          job_cluster_key: pipeline_cluster
+          spark_python_task:
+            python_file: src/ingestion/bronze_ingest.py
+            parameters:
+              - "--catalog"
+              - ${var.catalog}
+              - "--schema"
+              - ${var.schema}
+              - "--landing-zone"
+              - ${var.landing_zone}
+              - "--checkpoint-path"
+              - "${var.checkpoint_root}/bronze"
+
+        # Task 2: Silver Transformation (bronze → silver)
+        - task_key: silver_transformation
+          depends_on:
+            - task_key: bronze_ingestion
+          job_cluster_key: pipeline_cluster
+          spark_python_task:
+            python_file: src/transformations/silver_transform.py
+            parameters:
+              - "--catalog"
+              - ${var.catalog}
+              - "--schema"
+              - ${var.schema}
+
+        # Task 3: Gold Aggregation (silver → gold)
+        - task_key: gold_aggregation
+          depends_on:
+            - task_key: silver_transformation
+          job_cluster_key: pipeline_cluster
+          spark_python_task:
+            python_file: src/transformations/gold_aggregate.py
+            parameters:
+              - "--catalog"
+              - ${var.catalog}
+              - "--schema"
+              - ${var.schema}
+
+        # Task 4: Data Quality Validation
+        - task_key: data_quality_checks
+          depends_on:
+            - task_key: gold_aggregation
+          job_cluster_key: pipeline_cluster
+          spark_python_task:
+            python_file: src/transformations/data_quality.py
+            parameters:
+              - "--catalog"
+              - ${var.catalog}
+              - "--schema"
+              - ${var.schema}
+
+      job_clusters:
+        - job_cluster_key: pipeline_cluster
+          new_cluster:
+            spark_version: "16.3.x-scala2.12"
+            node_type_id: "Standard_DS3_v2"
+            num_workers: 2
+            spark_conf:
+              "spark.databricks.delta.optimizeWrite.enabled": "true"
+              "spark.databricks.delta.autoCompact.enabled": "true"
+
+# ============================================================================
+# Targets: Environment-specific overrides
+# ============================================================================
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://adb-984752964297111.11.azuredatabricks.net
+    variables:
+      catalog: "main"
+      schema: "retail_analytics_dev"
+      landing_zone: "/Volumes/main/retail_analytics_dev/data/landing_zone"
+      checkpoint_root: "/Volumes/main/retail_analytics_dev/data/checkpoints"
+
+  staging:
+    workspace:
+      host: https://adb-984752964297111.11.azuredatabricks.net
+    variables:
+      catalog: "main"
+      schema: "retail_analytics_staging"
+      landing_zone: "/Volumes/main/retail_analytics_staging/data/landing_zone"
+      checkpoint_root: "/Volumes/main/retail_analytics_staging/data/checkpoints"
+    resources:
+      jobs:
+        retail_order_pipeline:
+          schedule:
+            quartz_cron_expression: "0 0 6 * * ?"
+            timezone_id: "UTC"
+            pause_status: PAUSED
+
+  prod:
+    mode: production
+    workspace:
+      host: https://adb-984752964297111.11.azuredatabricks.net
+    variables:
+      catalog: "main"
+      schema: "retail_analytics_prod"
+      landing_zone: "/Volumes/main/retail_analytics_prod/data/landing_zone"
+      checkpoint_root: "/Volumes/main/retail_analytics_prod/data/checkpoints"
+    resources:
+      jobs:
+        retail_order_pipeline:
+          # Run as service principal in production
+          # run_as:
+          #   service_principal_name: "sp-retail-pipeline-prod"
+          schedule:
+            quartz_cron_expression: "0 0 2 * * ?"
+            timezone_id: "UTC"
+            pause_status: UNPAUSED
+          job_clusters:
+            - job_cluster_key: pipeline_cluster
+              new_cluster:
+                spark_version: "16.3.x-scala2.12"
+                node_type_id: "Standard_DS4_v2"
+                num_workers: 4
+                spark_conf:
+                  "spark.databricks.delta.optimizeWrite.enabled": "true"
+                  "spark.databricks.delta.autoCompact.enabled": "true"
+          permissions:
+            - level: CAN_VIEW
+              group_name: "data_analysts"
